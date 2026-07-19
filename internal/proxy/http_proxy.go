@@ -1,26 +1,27 @@
-package main
+package proxy
 
 import (
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sync/atomic"
 	"time"
 )
 
-func main() {
+func NewReverseProxy(targets []*url.URL) *httputil.ReverseProxy {
 
-	// Define the target backend server URL
-	targetURL, err := url.Parse("http://localhost:8081")
-
-	if err != nil {
-		log.Fatalf("Fail to parse target URL %v", err)
-	}
+	// Counter for round-robin rotation
+	var counter uint64
 
 	// Create the reverse proxy using the Rewrite hook
 	proxy := &httputil.ReverseProxy{
 
 		Rewrite: func(pr *httputil.ProxyRequest) {
+
+			// Automatic increment the counter and modulo by total backends
+			idx := atomic.AddUint64(&counter, 1) % uint64(len(targets))
+			targetURL := targets[idx]
 
 			// Route the request to target backend
 			pr.SetURL(targetURL)
@@ -31,6 +32,8 @@ func main() {
 			// Standeread X-forwarded-for hearders for the backend
 			// X-Forwarded-For preserves the original client IP
 			pr.SetXForwarded()
+
+			log.Printf("[Proxy Log] Forwarded traffic to target index %d -> %s", idx, targetURL.String())
 		},
 
 		// Custom connection pooling for performance
@@ -41,6 +44,11 @@ func main() {
 		},
 	}
 
+	return proxy
+}
+
+func StartProxy(port string, proxy *httputil.ReverseProxy) {
+
 	// Register the proxy as a main HTTP handler
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Proxying request: %s %s", r.Method, r.URL.Path)
@@ -48,8 +56,9 @@ func main() {
 	})
 
 	// start the reverse proxy server
-	log.Println("Reverse proxy running on : 8081...")
-	if err := http.ListenAndServe(":8081", nil); err != nil {
+	log.Printf("Reverse proxy running on http://localhost%s ", port)
+
+	if err := http.ListenAndServe(port, nil); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}
 
