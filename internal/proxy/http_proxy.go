@@ -1,46 +1,94 @@
 package proxy
 
 import (
+	"context"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"sync/atomic"
 	"time"
+
+	"github.com/Henildiyora/loadBalancer/internal/backend"
 )
 
-func NewReverseProxy(targets []*url.URL) *httputil.ReverseProxy {
+// Context key used to carry the selected server along the proxy lifecycle
+type contextKey int
 
-	// Counter for round-robin rotation
-	var counter uint64
+const backendKey contextKey = iota
+
+func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 
 	// Create the reverse proxy using the Rewrite hook
 	proxy := &httputil.ReverseProxy{
 
 		Rewrite: func(pr *httputil.ProxyRequest) {
 
-			// Automatic increment the counter and modulo by total backends
-			idx := atomic.AddUint64(&counter, 1) % uint64(len(targets))
-			targetURL := targets[idx]
+			// 1.
+			// Scan our array pools to find the least loaded backend server
+			// Find least loaded backend
+			var chosenBackend *backend.BackendServer
+			var minConns int64 = math.MaxInt64 // Start with very high number
 
-			// Route the request to target backend
+			// Loop thriugh all target backends
+			for _, b := range targets {
+
+				currentConns := b.GetConns() // Get the current connections
+				if currentConns < minConns { // if the backends has fewer connections ...
+					minConns = currentConns // Update the minimum
+					chosenBackend = b       // pick this backend
+				}
+				// Example: If backends have [5, 2, 8] connections, `chosenBackend` will be the one with 2.
+			}
+
+			// 2.
+			// Increment the connection counter for the chosen
+			// Safely register this connection to our picked server node
+			chosenBackend.IncrementConns()       // Atomically increment: e.g., 2 → 3
+			defer chosenBackend.DecrementConns() // Defer ensures this runs AFTER the request completes
+
+			// 3.
+			// Set up the request to forward to the chosen backend
+			targetURL, _ := url.Parse("http://" + chosenBackend.Addr) // e.g., "http://127.0.0.1:8082"
+
+			// Forward the request to this URL
 			pr.SetURL(targetURL)
 
 			// Update the host handler to match the target backend
+			// Set the Host header
 			pr.Out.Header.Set("Host", targetURL.Host)
 
 			// Standeread X-forwarded-for hearders for the backend
 			// X-Forwarded-For preserves the original client IP
 			pr.SetXForwarded()
 
-			log.Printf("[Proxy Log] Forwarded traffic to target index %d -> %s", idx, targetURL.String())
+			// 4.
+			// Inject our backend reference into request context so downstream hooks can read it
+			// Store the chosen backend in the request context
+			ctx := context.WithValue(pr.In.Context(), backendKey, chosenBackend)
+			pr.Out = pr.Out.WithContext(ctx) // Pass the context to the outgoing request
+
+			// 5.
+			// Log the routing decision
+			log.Printf("[Proxy Log] Route selected -> Port %d (Active Conns: %d)", chosenBackend.Port, chosenBackend.GetConns())
+		},
+
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			log.Printf("[Proxy Error] Communication failed: %v", err)
+			w.WriteHeader(http.StatusBadGateway) // Return 502 to the client
+
+			// The defer chosenBackend.DecrementConns() still runs (because defer is called before the error).
+			// The ActiveConns counter is decremented (e.g., 3 → 2).
+
 		},
 
 		// Custom connection pooling for performance
 		Transport: &http.Transport{
-			MaxIdleConns:        100,
-			IdleConnTimeout:     90 * time.Second,
-			TLSHandshakeTimeout: 10 * time.Second,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 5 * time.Second,
 		},
 	}
 
@@ -56,8 +104,7 @@ func StartProxy(port string, proxy *httputil.ReverseProxy) {
 	})
 
 	// start the reverse proxy server
-	log.Printf("Reverse proxy running on http://localhost%s ", port)
-
+	log.Printf("Least-Connections reverse proxy running on http://localhost%s", port)
 	if err := http.ListenAndServe(port, nil); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}

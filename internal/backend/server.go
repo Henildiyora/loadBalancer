@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sync/atomic"
 )
 
 // BackendServer defines the configuration for a single mock backend instance
 type BackendServer struct {
-	Port int
-	Addr string
+	Port        int
+	Addr        string
+	ActiveConns int64
 }
 
 // NewBackendServer is a constructor helper to build our server configuration
@@ -36,7 +38,22 @@ func (bs *BackendServer) Start() {
 		Handler: handler,
 	}
 
-	if err := server.ListenAndServe(); err != http.ErrServerClosed {
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Failed to start backend on port %d: %v", bs.Port, err)
 	}
+}
+
+// IncrementConns safely builds up our active request counter
+func (bs *BackendServer) IncrementConns() {
+	atomic.AddInt64(&bs.ActiveConns, 1)
+}
+
+// DecrementConns drops our active request tracker when processing ends
+func (bs *BackendServer) DecrementConns() {
+	atomic.AddInt64(&bs.ActiveConns, -1)
+}
+
+// GetConns reads the current concurent tracking value safely
+func (bs *BackendServer) GetConns() int64 {
+	return atomic.LoadInt64(&bs.ActiveConns)
 }

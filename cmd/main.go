@@ -1,8 +1,7 @@
 package main
 
 import (
-	"fmt"
-	"net/url"
+	"log"
 	"time"
 
 	"github.com/Henildiyora/loadBalancer/internal/backend"
@@ -13,8 +12,8 @@ func main() {
 
 	// Define the ports we want out mock servers to use
 	ports := []int{8081, 8082, 8083}
+	targets := make([]*backend.BackendServer, 0, len(ports))
 
-	var targets []*url.URL
 	for _, port := range ports {
 
 		// initialize the struct configuration
@@ -24,8 +23,18 @@ func main() {
 		go serverConfig.Start()
 
 		// Construct the destination URL for our proxy array
-		targetURL, _ := url.Parse(fmt.Sprintf("http://%s", serverConfig.Addr))
-		targets = append(targets, targetURL)
+		targets = append(targets, serverConfig)
+
+		go func() {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+
+			for range ticker.C {
+				for _, b := range targets {
+					log.Printf("Backend %d: Active Conns = %d", b.Port, b.GetConns())
+				}
+			}
+		}()
 
 	}
 
