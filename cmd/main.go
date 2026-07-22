@@ -25,21 +25,26 @@ func main() {
 		// Construct the destination URL for our proxy array
 		targets = append(targets, serverConfig)
 
-		go func() {
-			ticker := time.NewTicker(5 * time.Second)
-			defer ticker.Stop()
-
-			for range ticker.C {
-				for _, b := range targets {
-					log.Printf("Backend %d: Active Conns = %d", b.Port, b.GetConns())
-				}
-			}
-		}()
-
 	}
 
-	// Give the mock servers a split second to finish booting up
-	time.Sleep(100 * time.Millisecond)
+	// Give backends time to start
+	time.Sleep(1 * time.Second) // Increased from 100ms to 1s for reliability
+
+	// Log initial backend status
+	for _, b := range targets {
+		log.Printf("Backend %d started at %s ", b.Port, b.Addr)
+	}
+
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+
+		for range ticker.C {
+			for _, b := range targets {
+				log.Printf("Backend %d: Active Conns = %d", b.Port, b.GetConns())
+			}
+		}
+	}()
 
 	// Create and start the proxy
 	reverseProxy := proxy.NewReverseProxy(targets)

@@ -41,13 +41,25 @@ func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 				// Example: If backends have [5, 2, 8] connections, `chosenBackend` will be the one with 2.
 			}
 
+			// // If no backends are available, return 503
+			// if chosenBackend == nil {
+			// 	log.Printf("[Proxy Error] No backend available")
+			// 	pr.Out.WriteHeader(http.StatusServiceUnavailable)
+			// 	return
+			// }
+
 			// 2.
 			// Increment the connection counter for the chosen
 			// Safely register this connection to our picked server node
-			chosenBackend.IncrementConns()       // Atomically increment: e.g., 2 → 3
-			defer chosenBackend.DecrementConns() // Defer ensures this runs AFTER the request completes
+			chosenBackend.IncrementConns() // Atomically increment: e.g., 2 → 3
 
 			// 3.
+			// Inject our backend reference into request context so downstream hooks can read it
+			// Store the chosen backend in the request context
+			ctx := context.WithValue(pr.In.Context(), backendKey, chosenBackend)
+			pr.Out = pr.Out.WithContext(ctx) // Pass the context to the outgoing request
+
+			// 4.
 			// Set up the request to forward to the chosen backend
 			targetURL, _ := url.Parse("http://" + chosenBackend.Addr) // e.g., "http://127.0.0.1:8082"
 
@@ -62,24 +74,29 @@ func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 			// X-Forwarded-For preserves the original client IP
 			pr.SetXForwarded()
 
-			// 4.
-			// Inject our backend reference into request context so downstream hooks can read it
-			// Store the chosen backend in the request context
-			ctx := context.WithValue(pr.In.Context(), backendKey, chosenBackend)
-			pr.Out = pr.Out.WithContext(ctx) // Pass the context to the outgoing request
-
 			// 5.
 			// Log the routing decision
 			log.Printf("[Proxy Log] Route selected -> Port %d (Active Conns: %d)", chosenBackend.Port, chosenBackend.GetConns())
 		},
 
+		ModifyResponse: func(r *http.Response) error {
+			if b, ok := r.Request.Context().Value(backendKey).(*backend.BackendServer); ok {
+				b.DecrementConns()
+				log.Printf("[DEBUG] Decremented Backend %d (ActiveConns: %d)",
+					b.Port, b.GetConns())
+			}
+			return nil
+		},
+
+		// Decrement the counter if the backend fails
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			log.Printf("[Proxy Error] Communication failed: %v", err)
-			w.WriteHeader(http.StatusBadGateway) // Return 502 to the client
-
-			// The defer chosenBackend.DecrementConns() still runs (because defer is called before the error).
-			// The ActiveConns counter is decremented (e.g., 3 → 2).
-
+			if b, ok := r.Context().Value(backendKey).(*backend.BackendServer); ok {
+				b.DecrementConns()
+				log.Printf("[DEBUG] Decremented Backend %d (ActiveConns: %d) due to error",
+					b.Port, b.GetConns())
+			}
+			w.WriteHeader(http.StatusBadGateway)
 		},
 
 		// Custom connection pooling for performance

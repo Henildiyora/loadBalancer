@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"sync/atomic"
+	"time"
 )
 
 // BackendServer defines the configuration for a single mock backend instance
@@ -25,6 +26,9 @@ func NewBackendServer(port int) *BackendServer {
 func (bs *BackendServer) Start() {
 	handler := http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
+
+			// Simulate a slow response (e.g., 100ms)
+			time.Sleep(100 * time.Millisecond)
 
 			// Visually identify which backend answered the request
 			fmt.Fprintf(w, "Hello from Backend on port %d\n", bs.Port)
