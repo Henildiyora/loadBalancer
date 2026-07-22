@@ -36,12 +36,12 @@ func main() {
 	}
 
 	go func() {
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(10 * time.Second) // Check every 10 seconds
 		defer ticker.Stop()
 
 		for range ticker.C {
 			for _, b := range targets {
-				log.Printf("Backend %d: Active Conns = %d", b.Port, b.GetConns())
+				b.CheckHealth()
 			}
 		}
 	}()

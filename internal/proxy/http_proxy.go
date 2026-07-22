@@ -33,6 +33,11 @@ func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 			// Loop thriugh all target backends
 			for _, b := range targets {
 
+				// Skipping the unhealthy backends
+				if !b.IsHealthy {
+					continue
+				}
+
 				currentConns := b.GetConns() // Get the current connections
 				if currentConns < minConns { // if the backends has fewer connections ...
 					minConns = currentConns // Update the minimum
@@ -41,12 +46,11 @@ func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 				// Example: If backends have [5, 2, 8] connections, `chosenBackend` will be the one with 2.
 			}
 
-			// // If no backends are available, return 503
-			// if chosenBackend == nil {
-			// 	log.Printf("[Proxy Error] No backend available")
-			// 	pr.Out.WriteHeader(http.StatusServiceUnavailable)
-			// 	return
-			// }
+			// If no backends are available, return 503
+			if chosenBackend == nil {
+				log.Printf("[Proxy Error] No healthy backends available")
+				return
+			}
 
 			// 2.
 			// Increment the connection counter for the chosen
