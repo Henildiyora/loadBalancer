@@ -14,6 +14,8 @@ type BackendServer struct {
 	Addr        string
 	ActiveConns int64
 	IsHealthy   bool
+	TotalReqs   int64
+	MaxConns    int64
 }
 
 // NewBackendServer is a constructor helper to build our server configuration
@@ -22,6 +24,7 @@ func NewBackendServer(port int) *BackendServer {
 		Port:      port,
 		Addr:      fmt.Sprintf("127.0.0.1:%d", port),
 		IsHealthy: true, // Assume healthy initially
+		MaxConns:  100,  // Set a reasonable limit
 	}
 }
 
@@ -73,6 +76,10 @@ func (bs *BackendServer) CheckHealth() {
 // IncrementConns safely builds up our active request counter
 func (bs *BackendServer) IncrementConns() {
 	atomic.AddInt64(&bs.ActiveConns, 1)
+
+	// Increment connection aslo increment total request
+	atomic.AddInt64(&bs.TotalReqs, 1)
+
 }
 
 // DecrementConns drops our active request tracker when processing ends
@@ -83,4 +90,19 @@ func (bs *BackendServer) DecrementConns() {
 // GetConns reads the current concurent tracking value safely
 func (bs *BackendServer) GetConns() int64 {
 	return atomic.LoadInt64(&bs.ActiveConns)
+}
+
+// IncrementTotalReqs increment the total request counter
+func (bs *BackendServer) IncrementTotalReqs() {
+	atomic.AddInt64(&bs.TotalReqs, 1)
+}
+
+// GetTotalReqs returns the total number of requests handled
+func (bs *BackendServer) GetTotalReqs() int64 {
+	return atomic.LoadInt64(&bs.TotalReqs)
+}
+
+// CanAcceptConnection check if backend can accept more connections.
+func (bs *BackendServer) CanAcceptConnection() bool {
+	return bs.IsHealthy && bs.GetConns() < bs.MaxConns
 }

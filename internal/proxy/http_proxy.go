@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/Henildiyora/loadBalancer/internal/backend"
@@ -17,24 +18,78 @@ type contextKey int
 
 const backendKey contextKey = iota
 
+type ProxyState struct {
+	targets      []*backend.BackendServer
+	lastSelected *backend.BackendServer // Cache the last selected backend
+	lastMinConns int64                  // Cache the last minimum connections
+	mu           sync.Mutex             // Protect the cache
+}
+
 func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
+
+	state := &ProxyState{
+		targets: targets,
+	}
 
 	// Create the reverse proxy using the Rewrite hook
 	proxy := &httputil.ReverseProxy{
 
 		Rewrite: func(pr *httputil.ProxyRequest) {
 
-			// 1.
-			// Scan our array pools to find the least loaded backend server
-			// Find least loaded backend
+			state.mu.Lock()
+			defer state.mu.Unlock()
+
+			// If we have a cached backend and its connections haven't changed much, use it
+			if state.lastSelected != nil && state.lastSelected.IsHealthy {
+				currentConns := state.lastSelected.GetConns()
+				if currentConns <= state.lastMinConns+1 { // Allow slight deviation
+
+					// 1.
+					// Scan our array pools to find the least loaded backend server
+					// Find least loaded backend
+					chosenBackend := state.lastSelected
+					chosenBackend.IncrementConns()
+					state.lastMinConns = currentConns + 1
+					defer chosenBackend.DecrementConns()
+
+					// 2.
+					// Set up the request to forward to the chosen backend
+					targetURL, _ := url.Parse("http://" + chosenBackend.Addr) // e.g., "http://127.0.0.1:8082"
+
+					// Forward the request to this URL
+					pr.SetURL(targetURL)
+
+					// Update the host handler to match the target backend
+					// Set the Host header
+					pr.Out.Header.Set("Host", targetURL.Host)
+
+					// Standeread X-forwarded-for hearders for the backend
+					// X-Forwarded-For preserves the original client IP
+					pr.SetXForwarded()
+
+					// 3.
+					// Inject our backend reference into request context so downstream hooks can read it
+					// Store the chosen backend in the request context
+					ctx := context.WithValue(pr.In.Context(), backendKey, chosenBackend)
+					pr.Out = pr.Out.WithContext(ctx) // Pass the context to the outgoing request
+
+					// 4.
+					// Log the routing decision
+					log.Printf("[Proxy Log] Route selected -> Port %d (Active Conns: %d)", chosenBackend.Port, chosenBackend.GetConns())
+
+					return
+				}
+			}
+
+			// Otherwise, find the least loaded backend
 			var chosenBackend *backend.BackendServer
-			var minConns int64 = math.MaxInt64 // Start with very high number
+			var minConns int64 = math.MaxInt64
 
 			// Loop thriugh all target backends
 			for _, b := range targets {
 
-				// Skipping the unhealthy backends
-				if !b.IsHealthy {
+				// Skipping the unhealthy backends or at max connections
+				if !b.IsHealthy || !b.CanAcceptConnection() {
 					continue
 				}
 
@@ -52,35 +107,26 @@ func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 				return
 			}
 
-			// 2.
+			// Update cache
+			state.lastSelected = chosenBackend
+			state.lastMinConns = minConns
+
 			// Increment the connection counter for the chosen
 			// Safely register this connection to our picked server node
 			chosenBackend.IncrementConns() // Atomically increment: e.g., 2 → 3
+			defer chosenBackend.DecrementConns()
 
-			// 3.
-			// Inject our backend reference into request context so downstream hooks can read it
-			// Store the chosen backend in the request context
-			ctx := context.WithValue(pr.In.Context(), backendKey, chosenBackend)
-			pr.Out = pr.Out.WithContext(ctx) // Pass the context to the outgoing request
+			targetURL, _ := url.Parse("http://" + chosenBackend.Addr)
 
-			// 4.
-			// Set up the request to forward to the chosen backend
-			targetURL, _ := url.Parse("http://" + chosenBackend.Addr) // e.g., "http://127.0.0.1:8082"
-
-			// Forward the request to this URL
 			pr.SetURL(targetURL)
-
-			// Update the host handler to match the target backend
-			// Set the Host header
 			pr.Out.Header.Set("Host", targetURL.Host)
-
-			// Standeread X-forwarded-for hearders for the backend
-			// X-Forwarded-For preserves the original client IP
 			pr.SetXForwarded()
 
-			// 5.
-			// Log the routing decision
+			ctx := context.WithValue(pr.In.Context(), backendKey, chosenBackend)
+			pr.Out = pr.Out.WithContext(ctx)
+
 			log.Printf("[Proxy Log] Route selected -> Port %d (Active Conns: %d)", chosenBackend.Port, chosenBackend.GetConns())
+
 		},
 
 		ModifyResponse: func(r *http.Response) error {

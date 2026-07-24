@@ -2,6 +2,8 @@ package main
 
 import (
 	"log"
+	"net/http"
+	_ "net/http/pprof"
 	"time"
 
 	"github.com/Henildiyora/loadBalancer/internal/backend"
@@ -9,6 +11,11 @@ import (
 )
 
 func main() {
+
+	// Start pprof server on :6060
+	go func() {
+		log.Println(http.ListenAndServe("localhost:6060", nil))
+	}()
 
 	// Define the ports we want out mock servers to use
 	ports := []int{8081, 8082, 8083}
@@ -42,6 +49,8 @@ func main() {
 		for range ticker.C {
 			for _, b := range targets {
 				b.CheckHealth()
+				log.Printf("Backend %d: Total Reqs = %d, Active Conns = %d, IsHealthy = %t",
+					b.Port, b.GetTotalReqs(), b.GetConns(), b.IsHealthy)
 			}
 		}
 	}()
