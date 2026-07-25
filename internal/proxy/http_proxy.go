@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -19,16 +20,19 @@ type contextKey int
 const backendKey contextKey = iota
 
 type ProxyState struct {
-	targets      []*backend.BackendServer
-	lastSelected *backend.BackendServer // Cache the last selected backend
-	lastMinConns int64                  // Cache the last minimum connections
-	mu           sync.Mutex             // Protect the cache
+	targets        []*backend.BackendServer
+	lastSelected   *backend.BackendServer // Cache the last selected backend
+	globalMinConns int64                  // Global minimum connections (across all backends)
+	mu             sync.Mutex             // Protect the cache
+	cacheThreshold int64                  // Max allowed deviation (e.g., 2)
 }
 
 func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 
 	state := &ProxyState{
-		targets: targets,
+		targets:        targets,
+		globalMinConns: math.MaxInt64, // Initialize to a high value
+		cacheThreshold: 2,             // Allow cached backend if its connections <= lastMinConns + 2
 	}
 
 	// Create the reverse proxy using the Rewrite hook
@@ -39,18 +43,26 @@ func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 			state.mu.Lock()
 			defer state.mu.Unlock()
 
+			// Debug: Log all backends' ActiveConns
+			for _, b := range state.targets {
+				log.Printf("[DEBUG] Backend %d: ActiveConns = %d, IsHealthy = %t",
+					b.Port, b.GetConns(), b.IsHealthy)
+			}
+
+			// Try to use cached backend if valid
 			// If we have a cached backend and its connections haven't changed much, use it
 			if state.lastSelected != nil && state.lastSelected.IsHealthy {
+
 				currentConns := state.lastSelected.GetConns()
-				if currentConns <= state.lastMinConns+1 { // Allow slight deviation
+
+				// If cached backend's connections are still <= lastMinConns + threshold, use it
+				if currentConns <= state.globalMinConns+state.cacheThreshold { // Allow slight deviation
 
 					// 1.
 					// Scan our array pools to find the least loaded backend server
 					// Find least loaded backend
 					chosenBackend := state.lastSelected
 					chosenBackend.IncrementConns()
-					state.lastMinConns = currentConns + 1
-					defer chosenBackend.DecrementConns()
 
 					// 2.
 					// Set up the request to forward to the chosen backend
@@ -75,13 +87,14 @@ func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 
 					// 4.
 					// Log the routing decision
-					log.Printf("[Proxy Log] Route selected -> Port %d (Active Conns: %d)", chosenBackend.Port, chosenBackend.GetConns())
+					log.Printf("[Proxy Log] Route selected (cached) -> Port %d (Active Conns: %d)",
+						chosenBackend.Port, chosenBackend.GetConns())
 
 					return
 				}
 			}
 
-			// Otherwise, find the least loaded backend
+			// Otherwise, find the least loaded backend (full scan)
 			var chosenBackend *backend.BackendServer
 			var minConns int64 = math.MaxInt64
 
@@ -109,12 +122,14 @@ func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 
 			// Update cache
 			state.lastSelected = chosenBackend
-			state.lastMinConns = minConns
+			state.globalMinConns = minConns
 
+			log.Printf("[DEBUG] Selected Backend %d (minConns = %d)", chosenBackend.Port, minConns)
+
+			// Forwared Request
 			// Increment the connection counter for the chosen
 			// Safely register this connection to our picked server node
 			chosenBackend.IncrementConns() // Atomically increment: e.g., 2 → 3
-			defer chosenBackend.DecrementConns()
 
 			targetURL, _ := url.Parse("http://" + chosenBackend.Addr)
 
@@ -151,11 +166,15 @@ func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
 
 		// Custom connection pooling for performance
 		Transport: &http.Transport{
-			MaxIdleConns:          100,
-			MaxIdleConnsPerHost:   100,
+			MaxIdleConns:          1000, // Support high concurrency
+			MaxIdleConnsPerHost:   100,  // Limit per backend
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 5 * time.Second,
+			ResponseHeaderTimeout: 5 * time.Second, // 5s timeout for headers
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second, // Connection timeout
+				KeepAlive: 30 * time.Second, // Keep-alive timeout
+			}).DialContext,
 		},
 	}
 

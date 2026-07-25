@@ -2,7 +2,6 @@ package main
 
 import (
 	"log"
-	"net/http"
 	_ "net/http/pprof"
 	"time"
 
@@ -12,13 +11,16 @@ import (
 
 func main() {
 
-	// Start pprof server on :6060
-	go func() {
-		log.Println(http.ListenAndServe("localhost:6060", nil))
-	}()
+	// For normal testing
+	// // Define the ports we want out mock servers to use
+	// ports := []int{8081, 8082, 8083}
+	// targets := make([]*backend.BackendServer, 0, len(ports))
 
-	// Define the ports we want out mock servers to use
-	ports := []int{8081, 8082, 8083}
+	// For Cached testing
+	ports := make([]int, 30) // 30 Backends
+	for i := range ports {
+		ports[i] = 8081 + i // Ports 8081, 8082, ..., 8110
+	}
 	targets := make([]*backend.BackendServer, 0, len(ports))
 
 	for _, port := range ports {
