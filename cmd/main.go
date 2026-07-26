@@ -1,63 +1,76 @@
+// Command loadBalancer runs a learning L4/L7 load balancer in one process:
+//
+//	mock HTTP backends  → L7 proxy :8080
+//	mock TCP backends   → L4 proxy :9000
+//	health checker      → marks backends healthy/unhealthy
+//	stats dashboard     → :9090  (JSON at /stats)
+//
+// This is intentionally a demo, not production infrastructure.
 package main
 
 import (
 	"log"
-	_ "net/http/pprof"
 	"time"
 
 	"github.com/Henildiyora/loadBalancer/internal/backend"
 	"github.com/Henildiyora/loadBalancer/internal/proxy"
+	"github.com/Henildiyora/loadBalancer/internal/stats"
 )
 
 func main() {
+	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 
-	// For normal testing
-	// // Define the ports we want out mock servers to use
-	// ports := []int{8081, 8082, 8083}
-	// targets := make([]*backend.BackendServer, 0, len(ports))
-
-	// For Cached testing
-	ports := make([]int, 30) // 30 Backends
-	for i := range ports {
-		ports[i] = 8081 + i // Ports 8081, 8082, ..., 8110
-	}
-	targets := make([]*backend.BackendServer, 0, len(ports))
-
-	for _, port := range ports {
-
-		// initialize the struct configuration
-		serverConfig := backend.NewBackendServer(port)
-
-		// The 'go' keyword runs the server in the background so main() keeps executing
-		go serverConfig.Start()
-
-		// Construct the destination URL for our proxy array
-		targets = append(targets, serverConfig)
-
+	// -------------------------------------------------------------------------
+	// L7: HTTP backends + least-connections reverse proxy
+	// -------------------------------------------------------------------------
+	httpPorts := []int{8081, 8082, 8083}
+	httpTargets := make([]*backend.BackendServer, 0, len(httpPorts))
+	for _, port := range httpPorts {
+		srv := backend.NewBackendServer(port, backend.KindHTTP)
+		go srv.Start()
+		httpTargets = append(httpTargets, srv)
 	}
 
-	// Give backends time to start
-	time.Sleep(1 * time.Second) // Increased from 100ms to 1s for reliability
+	httpProxy := proxy.NewHTTPProxy(httpTargets)
+	// Set true while debugging selection; false keeps logs readable under load.
+	httpProxy.Verbose = false
+	go proxy.StartHTTPProxy(":8080", httpProxy)
 
-	// Log initial backend status
-	for _, b := range targets {
-		log.Printf("Backend %d started at %s ", b.Port, b.Addr)
+	// -------------------------------------------------------------------------
+	// L4: TCP echo backends + least-connections TCP proxy
+	// -------------------------------------------------------------------------
+	tcpPorts := []int{9001, 9002, 9003}
+	tcpTargets := make([]*backend.BackendServer, 0, len(tcpPorts))
+	for _, port := range tcpPorts {
+		srv := backend.NewBackendServer(port, backend.KindTCP)
+		go srv.StartTCP()
+		tcpTargets = append(tcpTargets, srv)
 	}
 
-	go func() {
-		ticker := time.NewTicker(10 * time.Second) // Check every 10 seconds
-		defer ticker.Stop()
+	tcpProxy := proxy.NewTCPProxy(tcpTargets)
+	go tcpProxy.Start(":9000")
 
-		for range ticker.C {
-			for _, b := range targets {
-				b.CheckHealth()
-				log.Printf("Backend %d: Total Reqs = %d, Active Conns = %d, IsHealthy = %t",
-					b.Port, b.GetTotalReqs(), b.GetConns(), b.IsHealthy)
-			}
-		}
-	}()
+	// -------------------------------------------------------------------------
+	// Active health checks (HTTP GET /health, TCP dial)
+	// Interval ~3s: snappy for demos; production usually slower + hysteresis.
+	// -------------------------------------------------------------------------
+	allBackends := append(append([]*backend.BackendServer{}, httpTargets...), tcpTargets...)
+	backend.StartHealthChecker(allBackends, 3*time.Second)
 
-	// Create and start the proxy
-	reverseProxy := proxy.NewReverseProxy(targets)
-	proxy.StartProxy(":8080", reverseProxy)
+	// Give listeners a moment to bind before we advertise ready.
+	time.Sleep(200 * time.Millisecond)
+
+	// -------------------------------------------------------------------------
+	// Stats / dashboard on a separate admin port
+	// -------------------------------------------------------------------------
+	statsServer := stats.New(httpProxy, tcpProxy)
+	go statsServer.Start(":9090")
+
+	log.Println("Ready:")
+	log.Println("  L7 HTTP  → http://localhost:8080")
+	log.Println("  L4 TCP   → localhost:9000")
+	log.Println("  Dashboard→ http://localhost:9090")
+
+	// Block forever; all work happens in goroutines.
+	select {}
 }

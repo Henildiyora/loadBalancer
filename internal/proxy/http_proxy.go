@@ -1,7 +1,15 @@
+// Package proxy — this file is the L7 (HTTP) path.
+//
+// We use net/http/httputil.ReverseProxy and plug into its Rewrite /
+// ModifyResponse / ErrorHandler hooks so we can:
+//   1. Choose a backend with least-connections
+//   2. Track ActiveConns for that choice
+//   3. Release the counter when the response finishes (or errors)
 package proxy
 
 import (
 	"context"
+	"errors"
 	"log"
 	"math"
 	"net"
@@ -9,190 +17,251 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Henildiyora/loadBalancer/internal/backend"
 )
 
-// Context key used to carry the selected server along the proxy lifecycle
+// Context keys carry proxy state along one request's lifetime.
 type contextKey int
 
-const backendKey contextKey = iota
+const (
+	// backendKey stores *backend.BackendServer so ModifyResponse / ErrorHandler
+	// know which counter to decrement.
+	backendKey contextKey = iota
+	// noBackendKey marks "selection failed" so Transport returns errNoBackend
+	// and ErrorHandler can write HTTP 503 instead of a confusing dial error.
+	noBackendKey
+)
 
+// errNoBackend is returned by our Transport when Rewrite found no capacity.
+var errNoBackend = errors.New("no healthy backends available")
+
+// ProxyState holds least-connections selection cache for the L7 proxy.
+//
+// Cache idea: if the last backend we picked is still close to the last known
+// global minimum (within cacheThreshold), reuse it and skip a full scan.
+// Learning caveat: globalMinConns can go stale as connections finish — that is
+// OK for a demo; production balancers recompute more carefully.
 type ProxyState struct {
 	targets        []*backend.BackendServer
-	lastSelected   *backend.BackendServer // Cache the last selected backend
-	globalMinConns int64                  // Global minimum connections (across all backends)
-	mu             sync.Mutex             // Protect the cache
-	cacheThreshold int64                  // Max allowed deviation (e.g., 2)
+	lastSelected   *backend.BackendServer
+	globalMinConns int64
+	mu             sync.Mutex
+	cacheThreshold int64
 }
 
-func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
+// HTTPProxy wraps httputil.ReverseProxy with metrics + our selection state.
+type HTTPProxy struct {
+	Proxy   *httputil.ReverseProxy
+	state   *ProxyState
+	Verbose bool // when true, log every backend's ActiveConns per request
 
+	TotalSelections atomic.Int64 // successful backend picks
+	NoBackendCount  atomic.Int64 // 503 path
+	ErrorCount      atomic.Int64 // dial / upstream failures (502)
+}
+
+// NewHTTPProxy builds an L7 least-connections reverse proxy.
+func NewHTTPProxy(targets []*backend.BackendServer) *HTTPProxy {
 	state := &ProxyState{
 		targets:        targets,
-		globalMinConns: math.MaxInt64, // Initialize to a high value
-		cacheThreshold: 2,             // Allow cached backend if its connections <= lastMinConns + 2
+		globalMinConns: math.MaxInt64,
+		cacheThreshold: 2, // reuse cache if conns <= min + 2
 	}
 
-	// Create the reverse proxy using the Rewrite hook
+	hp := &HTTPProxy{state: state}
+
+	// Base transport with pooling — ReverseProxy reuses idle connections to backends.
+	baseTransport := &http.Transport{
+		MaxIdleConns:          1000,
+		MaxIdleConnsPerHost:   100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+	}
+
 	proxy := &httputil.ReverseProxy{
-
+		// Rewrite runs before the outbound request is sent. This is where we
+		// pick a backend and rewrite the URL to that backend's address.
 		Rewrite: func(pr *httputil.ProxyRequest) {
-
 			state.mu.Lock()
 			defer state.mu.Unlock()
 
-			// Debug: Log all backends' ActiveConns
-			for _, b := range state.targets {
-				log.Printf("[DEBUG] Backend %d: ActiveConns = %d, IsHealthy = %t",
-					b.Port, b.GetConns(), b.IsHealthy)
-			}
-
-			// Try to use cached backend if valid
-			// If we have a cached backend and its connections haven't changed much, use it
-			if state.lastSelected != nil && state.lastSelected.IsHealthy {
-
-				currentConns := state.lastSelected.GetConns()
-
-				// If cached backend's connections are still <= lastMinConns + threshold, use it
-				if currentConns <= state.globalMinConns+state.cacheThreshold { // Allow slight deviation
-
-					// 1.
-					// Scan our array pools to find the least loaded backend server
-					// Find least loaded backend
-					chosenBackend := state.lastSelected
-					chosenBackend.IncrementConns()
-
-					// 2.
-					// Set up the request to forward to the chosen backend
-					targetURL, _ := url.Parse("http://" + chosenBackend.Addr) // e.g., "http://127.0.0.1:8082"
-
-					// Forward the request to this URL
-					pr.SetURL(targetURL)
-
-					// Update the host handler to match the target backend
-					// Set the Host header
-					pr.Out.Header.Set("Host", targetURL.Host)
-
-					// Standeread X-forwarded-for hearders for the backend
-					// X-Forwarded-For preserves the original client IP
-					pr.SetXForwarded()
-
-					// 3.
-					// Inject our backend reference into request context so downstream hooks can read it
-					// Store the chosen backend in the request context
-					ctx := context.WithValue(pr.In.Context(), backendKey, chosenBackend)
-					pr.Out = pr.Out.WithContext(ctx) // Pass the context to the outgoing request
-
-					// 4.
-					// Log the routing decision
-					log.Printf("[Proxy Log] Route selected (cached) -> Port %d (Active Conns: %d)",
-						chosenBackend.Port, chosenBackend.GetConns())
-
-					return
+			if hp.Verbose {
+				for _, b := range state.targets {
+					log.Printf("[L7 DEBUG] Backend %d: ActiveConns=%d Healthy=%t",
+						b.Port, b.GetConns(), b.Healthy())
 				}
 			}
 
-			// Otherwise, find the least loaded backend (full scan)
-			var chosenBackend *backend.BackendServer
-			var minConns int64 = math.MaxInt64
-
-			// Loop thriugh all target backends
-			for _, b := range targets {
-
-				// Skipping the unhealthy backends or at max connections
-				if !b.IsHealthy || !b.CanAcceptConnection() {
-					continue
-				}
-
-				currentConns := b.GetConns() // Get the current connections
-				if currentConns < minConns { // if the backends has fewer connections ...
-					minConns = currentConns // Update the minimum
-					chosenBackend = b       // pick this backend
-				}
-				// Example: If backends have [5, 2, 8] connections, `chosenBackend` will be the one with 2.
-			}
-
-			// If no backends are available, return 503
-			if chosenBackend == nil {
-				log.Printf("[Proxy Error] No healthy backends available")
+			chosen := selectHTTPBackend(state)
+			if chosen == nil {
+				// No capacity: mark context and let Transport return errNoBackend.
+				hp.NoBackendCount.Add(1)
+				log.Printf("[L7] No healthy backends available → will return 503")
+				ctx := context.WithValue(pr.In.Context(), noBackendKey, true)
+				pr.Out = pr.Out.WithContext(ctx)
 				return
 			}
 
-			// Update cache
-			state.lastSelected = chosenBackend
-			state.globalMinConns = minConns
+			// 1. Register this in-flight request on the chosen backend.
+			//    Example: ActiveConns 2 → 3
+			chosen.IncrementConns()
+			hp.TotalSelections.Add(1)
 
-			log.Printf("[DEBUG] Selected Backend %d (minConns = %d)", chosenBackend.Port, minConns)
-
-			// Forwared Request
-			// Increment the connection counter for the chosen
-			// Safely register this connection to our picked server node
-			chosenBackend.IncrementConns() // Atomically increment: e.g., 2 → 3
-
-			targetURL, _ := url.Parse("http://" + chosenBackend.Addr)
-
+			// 2. Point the outbound request at http://127.0.0.1:<port>/...
+			targetURL, err := url.Parse("http://" + chosen.Addr)
+			if err != nil {
+				log.Printf("[L7] Bad backend URL for port %d: %v", chosen.Port, err)
+				chosen.DecrementConns()
+				ctx := context.WithValue(pr.In.Context(), noBackendKey, true)
+				pr.Out = pr.Out.WithContext(ctx)
+				return
+			}
 			pr.SetURL(targetURL)
+
+			// 3. Host header should match the backend (some apps care).
 			pr.Out.Header.Set("Host", targetURL.Host)
+
+			// 4. X-Forwarded-* so the backend can see the original client.
 			pr.SetXForwarded()
 
-			ctx := context.WithValue(pr.In.Context(), backendKey, chosenBackend)
+			// 5. Stash backend in context for ModifyResponse / ErrorHandler.
+			ctx := context.WithValue(pr.In.Context(), backendKey, chosen)
 			pr.Out = pr.Out.WithContext(ctx)
 
-			log.Printf("[Proxy Log] Route selected -> Port %d (Active Conns: %d)", chosenBackend.Port, chosenBackend.GetConns())
-
+			log.Printf("[L7] Route selected -> Port %d (Active Conns: %d)",
+				chosen.Port, chosen.GetConns())
 		},
 
+		// ModifyResponse runs after a successful upstream response.
+		// Decrement here so ActiveConns reflects "still processing" accurately.
 		ModifyResponse: func(r *http.Response) error {
 			if b, ok := r.Request.Context().Value(backendKey).(*backend.BackendServer); ok {
 				b.DecrementConns()
-				log.Printf("[DEBUG] Decremented Backend %d (ActiveConns: %d)",
-					b.Port, b.GetConns())
+				if hp.Verbose {
+					log.Printf("[L7 DEBUG] Decremented backend %d (ActiveConns: %d)",
+						b.Port, b.GetConns())
+				}
 			}
 			return nil
 		},
 
-		// Decrement the counter if the backend fails
+		// ErrorHandler runs when Transport fails OR we inject errNoBackend.
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			log.Printf("[Proxy Error] Communication failed: %v", err)
+			// Always release the counter if we had already incremented.
 			if b, ok := r.Context().Value(backendKey).(*backend.BackendServer); ok {
 				b.DecrementConns()
-				log.Printf("[DEBUG] Decremented Backend %d (ActiveConns: %d) due to error",
-					b.Port, b.GetConns())
 			}
-			w.WriteHeader(http.StatusBadGateway)
+
+			if errors.Is(err, errNoBackend) || r.Context().Value(noBackendKey) != nil {
+				log.Printf("[L7] Returning 503: %v", err)
+				http.Error(w, "no healthy backends available", http.StatusServiceUnavailable)
+				return
+			}
+
+			hp.ErrorCount.Add(1)
+			log.Printf("[L7] Upstream error (502): %v", err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
 
-		// Custom connection pooling for performance
-		Transport: &http.Transport{
-			MaxIdleConns:          1000, // Support high concurrency
-			MaxIdleConnsPerHost:   100,  // Limit per backend
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 5 * time.Second, // 5s timeout for headers
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second, // Connection timeout
-				KeepAlive: 30 * time.Second, // Keep-alive timeout
-			}).DialContext,
-		},
+		// Custom RoundTrip: short-circuit when Rewrite marked noBackendKey.
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Context().Value(noBackendKey) != nil {
+				return nil, errNoBackend
+			}
+			return baseTransport.RoundTrip(req)
+		}),
 	}
 
-	return proxy
+	hp.Proxy = proxy
+	return hp
 }
 
-func StartProxy(port string, proxy *httputil.ReverseProxy) {
-
-	// Register the proxy as a main HTTP handler
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("Proxying request: %s %s", r.Method, r.URL.Path)
-		proxy.ServeHTTP(w, r)
-	})
-
-	// start the reverse proxy server
-	log.Printf("Least-Connections reverse proxy running on http://localhost%s", port)
-	if err := http.ListenAndServe(port, nil); err != nil {
-		log.Fatalf("Server error: %v", err)
+// selectHTTPBackend implements least-connections (+ optional cache).
+// Caller must hold state.mu.
+func selectHTTPBackend(state *ProxyState) *backend.BackendServer {
+	// Fast path: reuse lastSelected while it is still near the cached minimum.
+	if state.lastSelected != nil && state.lastSelected.CanAcceptConnection() {
+		current := state.lastSelected.GetConns()
+		if current <= state.globalMinConns+state.cacheThreshold {
+			return state.lastSelected
+		}
 	}
 
+	// Slow path: scan for the true least-loaded healthy backend.
+	// Example: conns [5, 2, 8] → pick index with 2.
+	var chosen *backend.BackendServer
+	var minConns int64 = math.MaxInt64
+
+	for _, b := range state.targets {
+		if !b.CanAcceptConnection() {
+			continue
+		}
+		current := b.GetConns()
+		if current < minConns {
+			minConns = current
+			chosen = b
+		}
+	}
+
+	if chosen == nil {
+		return nil
+	}
+
+	state.lastSelected = chosen
+	state.globalMinConns = minConns
+	return chosen
+}
+
+// Targets exposes the backend pool for the stats server.
+func (hp *HTTPProxy) Targets() []*backend.BackendServer {
+	return hp.state.targets
+}
+
+// StartHTTPProxy serves the L7 proxy on the given address (e.g. ":8080").
+func StartHTTPProxy(addr string, hp *HTTPProxy) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		log.Printf("[L7] Proxying %s %s", r.Method, r.URL.Path)
+		hp.Proxy.ServeHTTP(w, r)
+	})
+
+	log.Printf("[L7] Least-connections HTTP proxy on http://localhost%s", addr)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Fatalf("[L7] Server error: %v", err)
+	}
+}
+
+// roundTripFunc lets us use a function as http.RoundTripper (keeps Transport hook small).
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+// ---- Backward-compatible aliases (older main / tests may use these names) ----
+
+// NewReverseProxy is an alias for NewHTTPProxy().Proxy for simple call sites.
+// Prefer NewHTTPProxy when you need metrics.
+func NewReverseProxy(targets []*backend.BackendServer) *httputil.ReverseProxy {
+	return NewHTTPProxy(targets).Proxy
+}
+
+// StartProxy is an alias that wraps a bare ReverseProxy (no metrics).
+func StartProxy(port string, p *httputil.ReverseProxy) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p.ServeHTTP(w, r)
+	})
+	log.Printf("[L7] Reverse proxy on http://localhost%s", port)
+	if err := http.ListenAndServe(port, mux); err != nil {
+		log.Fatalf("[L7] Server error: %v", err)
+	}
 }
