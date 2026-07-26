@@ -1,0 +1,35 @@
+# Prometheus + Grafana for the learning load balancer.
+#
+# The Go LB still runs on the host:  go run ./cmd
+# This stack only scrapes http://host.docker.internal:9090/metrics
+#
+#   docker compose up -d
+#   Grafana  → http://localhost:3000  (admin / admin)
+#   Prometheus → http://localhost:9091
+services:
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: lb-prometheus
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9091:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: lb-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped

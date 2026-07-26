@@ -1,0 +1,14 @@
+# Scrape the load balancer /metrics on the host.
+# host.docker.internal works on Docker Desktop (Mac/Windows) and with
+# extra_hosts: host-gateway on Linux Compose.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: loadbalancer
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:9090"]
+        labels:
+          app: loadbalancer

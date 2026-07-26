@@ -1,37 +1,43 @@
 # Load Balancer (Go) — Learning Project
 
-A small **Layer-4 (TCP)** and **Layer-7 (HTTP)** load balancer written in Go to learn how reverse proxies, least-connections routing, health checks, and connection accounting work.
+A small **Layer-4 (TCP)** and **Layer-7 (HTTP)** load balancer written in Go to learn how reverse proxies, selection algorithms, health checks, Prometheus metrics, and Grafana dashboards work.
 
-This is **not** Nginx or HAProxy. Everything runs in **one process** with mock backends so you can experiment with `go run`.
+This is **not** Nginx or HAProxy. Everything (mocks + proxies) runs in **one process** so `go run ./cmd` is enough.
 
 ## Architecture
 
 ```text
                     ┌─────────────────────────┐
-   Browser ────────►│  Stats dashboard :9090  │
-                    │  GET /  and  GET /stats │
+   Browser ────────►│  Stats :9090            │
+                    │  /  /stats  /metrics    │
                     └───────────┬─────────────┘
-                                │ reads counters
+                                │ scraped by
+                         Prometheus (:9091)
+                                │
+                            Grafana (:3000)
+
            ┌────────────────────┼────────────────────┐
            ▼                    ▼                    ▼
     HTTP clients          Health checker         TCP clients
            │                    │                    │
            ▼                    ▼                    ▼
     L7 proxy :8080  ◄──── probes ────►        L4 proxy :9000
-           │                                         │
+           │              Selector                    │
+           │     least_conn | round_robin | ip_hash   │
      ┌─────┼─────┐                             ┌─────┼─────┐
      ▼     ▼     ▼                             ▼     ▼     ▼
    :8081 :8082 :8083                         :9001 :9002 :9003
-   (HTTP mocks)                               (TCP echo mocks)
 ```
 
 | Port | Role |
 |------|------|
-| `:8080` | L7 HTTP least-connections proxy |
-| `:8081–8083` | Mock HTTP backends (`/` + `/health`) |
-| `:9000` | L4 TCP least-connections proxy |
+| `:8080` | L7 HTTP proxy |
+| `:8081–8083` | Mock HTTP backends |
+| `:9000` | L4 TCP proxy |
 | `:9001–9003` | Mock TCP echo backends |
-| `:9090` | Live dashboard + JSON `/stats` |
+| `:9090` | Dashboard + JSON `/stats` + Prometheus `/metrics` |
+| `:9091` | Prometheus UI (Docker) |
+| `:3000` | Grafana (Docker) |
 
 ## Quick start
 
@@ -39,79 +45,101 @@ This is **not** Nginx or HAProxy. Everything runs in **one process** with mock b
 go run ./cmd
 ```
 
+Change algorithm (applies to **both** L4 and L7):
+
+```bash
+LB_ALGORITHM=least_conn  go run ./cmd   # default
+LB_ALGORITHM=round_robin go run ./cmd
+LB_ALGORITHM=ip_hash     go run ./cmd
+```
+
 Then:
 
 ```bash
-# L7 — you should see different backend ports across requests
 curl http://localhost:8080/
-
-# L4 — echo through the TCP proxy
-echo "hello" | nc localhost 9000
-
-# Metrics
-curl -s http://localhost:9090/stats | head
-open http://localhost:9090   # dashboard
+echo "hello" | nc -w 1 localhost 9000
+open http://localhost:9090
+curl -s http://localhost:9090/metrics | head
 ```
 
-## How least-connections works
+## Selection algorithms
 
-Both proxies track **ActiveConns** per backend:
+| Algorithm | Env value | Behavior |
+|-----------|-----------|----------|
+| Least connections | `least_conn` | Pick healthy backend with fewest `ActiveConns` |
+| Round robin | `round_robin` | Rotate through healthy backends in order |
+| IP hash | `ip_hash` | Hash client IP → sticky backend (walk forward if unhealthy) |
 
-1. On accept / request → pick the healthy backend with the **fewest** in-flight sessions (with a small cache so we do not always full-scan).
-2. **Increment** when the session starts (after a successful dial on L4).
-3. **Decrement** when the session ends (HTTP response finished, or both TCP copy directions done).
+**How to compare:** run the same load under each algorithm and watch `/stats` totals or Grafana.
 
-Slow HTTP backends hold `ActiveConns` longer (they sleep on purpose), so new traffic naturally prefers lighter nodes — easy to see on the dashboard under load.
+```bash
+# HTTP burst
+for i in $(seq 1 100); do curl -s http://localhost:8080/ >/dev/null & done; wait
+
+# TCP burst
+for i in $(seq 1 100); do echo "m-$i" | nc -w 1 127.0.0.1 9000 >/dev/null & done; wait
+```
+
+With `round_robin`, totals stay nearly equal. With `least_conn`, slow backends get fewer new requests. With `ip_hash`, one client IP sticks to one backend.
 
 ## Health checks
 
-Every ~3 seconds:
+Every ~3s: HTTP `GET /health`, TCP `DialTimeout`. Unhealthy targets are skipped. L4 dial failures mark a backend unhealthy immediately.
 
-- **HTTP backends** → `GET /health`
-- **TCP backends** → short `DialTimeout`
+## Prometheus + Grafana
 
-Unhealthy targets are skipped. An L4 dial failure also marks that backend unhealthy immediately.
+### What you are learning
 
-## How to verify (good README demo)
+1. The LB **exposes** metrics at `/metrics` (Prometheus text format).
+2. **Prometheus scrapes** that URL on an interval (pull model — the LB does not push).
+3. **Grafana** queries Prometheus and draws graphs.
 
-1. Start the app, open [http://localhost:9090](http://localhost:9090).
-2. Run a burst of HTTP traffic and watch `activeConns` / `totalReqs` move:
+### Metrics exposed
 
-   ```bash
-   for i in $(seq 1 30); do curl -s http://localhost:8080/ >/dev/null & done; wait
-   ```
+| Series | Meaning |
+|--------|---------|
+| `lb_selections_total` | Successful picks (`layer`, `algorithm`, `backend`) |
+| `lb_no_backend_total` | Rejected when pool is empty/full |
+| `lb_dial_failures_total` | L4 dial errors |
+| `lb_errors_total` | L7 502-style errors |
+| `lb_active_connections` | In-flight per backend |
+| `lb_backend_up` | `1` healthy / `0` unhealthy |
 
-3. TCP spread:
+### Run the stack
 
-   ```bash
-   for i in $(seq 1 20); do echo "ping-$i" | nc -w 1 localhost 9000 & done; wait
-   curl -s http://localhost:9090/stats
-   ```
-
-4. Failure behavior: stop accepting on a backend (or block the port) and watch it flip to **unhealthy**; with all backends down, L7 returns **503**.
-
-## Load-test hints
-
-If you have [`hey`](https://github.com/rakyll/hey):
+Keep the LB running on the host, then:
 
 ```bash
-hey -n 500 -c 20 http://localhost:8080/
+docker compose up -d
 ```
 
-What “good” looks like for this demo:
+| Service | URL |
+|---------|-----|
+| Grafana | http://localhost:3000 (login `admin` / `admin`) |
+| Prometheus | http://localhost:9091 |
+| LB metrics | http://localhost:9090/metrics |
 
-- Requests distribute across `:8081–8083` (check response bodies or `/stats` `totalReqs`).
-- `activeConns` rises under concurrency and returns toward `0` when idle.
-- Dashboard updates about once per second without crashing the proxy.
+Open Grafana → **Dashboards** → **Load Balancer** (provisioned automatically).
+
+Generate traffic and watch panels update within a few scrape intervals (~5s).
+
+```bash
+docker compose down
+```
+
+> **Note:** Compose uses `host.docker.internal:9090` so Prometheus can reach the host LB (Docker Desktop Mac/Windows; Linux uses `extra_hosts: host-gateway`).
 
 ## Project layout
 
 ```text
-cmd/main.go                 # wires backends, proxies, health, stats
-internal/backend/           # mock HTTP + TCP servers, health probes
-internal/proxy/http_proxy.go # L7 least-connections reverse proxy
-internal/proxy/tcp_proxy.go  # L4 TCP tunnel proxy
-internal/stats/             # :9090 dashboard + JSON API
+cmd/main.go
+internal/backend/     # mock servers + health probes
+internal/proxy/       # L4/L7 proxies + shared Selector
+internal/metrics/     # Prometheus series
+internal/stats/       # :9090 dashboard, /stats, /metrics
+deploy/prometheus/    # scrape config
+deploy/grafana/       # datasource + dashboard provisioning
+docker-compose.yml
 ```
 
 ## Tests
@@ -120,22 +148,20 @@ internal/stats/             # :9090 dashboard + JSON API
 go test ./...
 ```
 
-Covers least-connections selection, L7 503 when no backends, L4 echo + connection accounting, health probes, and `/stats` JSON shape.
-
 ## Known limitations (by design)
 
 - Single process; mocks and proxies share one binary
-- In-memory counters only (no persistence)
-- No TLS termination, auth, or config file
-- Simple active probes (no failure thresholds / hysteresis)
-- Educational comments and demos over production hardening
+- One global `LB_ALGORITHM` for both layers
+- In-memory counters; no TLS / auth / config file
+- Simple probes (no failure hysteresis)
+- Observability stack is local Docker only
 
 ## What's next (ideas)
 
-- Round-robin vs least-connections comparison flag
-- Prometheus `/metrics` export
-- Config file / CLI flags for ports and intervals
-- Half-close (`CloseWrite`) polish on the TCP path
+- Weighted round-robin
+- Separate algorithms per layer
+- Run the LB itself in Compose
+- Alertmanager rules on `lb_backend_up`
 
 ## License
 

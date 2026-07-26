@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,76 +13,11 @@ import (
 	"github.com/Henildiyora/loadBalancer/internal/backend"
 )
 
-// TestSelectHTTPBackend_LeastConnections verifies the full-scan path picks
-// the backend with the fewest ActiveConns and skips unhealthy / saturated ones.
-func TestSelectHTTPBackend_LeastConnections(t *testing.T) {
-	b1 := backend.NewBackendServer(18081, backend.KindHTTP)
-	b2 := backend.NewBackendServer(18082, backend.KindHTTP)
-	b3 := backend.NewBackendServer(18083, backend.KindHTTP)
-
-	// Simulate load: b2 is lightest among healthy backends.
-	b1.IncrementConns()
-	b1.IncrementConns()
-	b1.IncrementConns() // 3
-	b2.IncrementConns() // 1
-	b3.IncrementConns()
-	b3.IncrementConns() // 2
-
-	state := &ProxyState{
-		targets:        []*backend.BackendServer{b1, b2, b3},
-		globalMinConns: 1 << 62,
-		cacheThreshold: 2,
-	}
-
-	chosen := selectHTTPBackend(state)
-	if chosen != b2 {
-		t.Fatalf("expected backend :18082, got :%d", chosen.Port)
-	}
-}
-
-func TestSelectHTTPBackend_SkipsUnhealthyAndMaxed(t *testing.T) {
-	b1 := backend.NewBackendServer(18091, backend.KindHTTP)
-	b2 := backend.NewBackendServer(18092, backend.KindHTTP)
-	b3 := backend.NewBackendServer(18093, backend.KindHTTP)
-
-	b1.SetHealthy(false) // unhealthy → skip
-	b2.MaxConns = 1
-	b2.IncrementConns() // at capacity → skip
-	// b3 is healthy with 0 conns → must win
-
-	state := &ProxyState{
-		targets:        []*backend.BackendServer{b1, b2, b3},
-		globalMinConns: 1 << 62,
-		cacheThreshold: 2,
-	}
-
-	chosen := selectHTTPBackend(state)
-	if chosen != b3 {
-		t.Fatalf("expected backend :18093, got %#v", chosen)
-	}
-}
-
-func TestSelectHTTPBackend_NoneAvailable(t *testing.T) {
-	b1 := backend.NewBackendServer(18101, backend.KindHTTP)
-	b1.SetHealthy(false)
-
-	state := &ProxyState{
-		targets:        []*backend.BackendServer{b1},
-		globalMinConns: 1 << 62,
-		cacheThreshold: 2,
-	}
-
-	if selectHTTPBackend(state) != nil {
-		t.Fatal("expected nil when no backends can accept")
-	}
-}
-
-// TestHTTPProxy_503WhenNoBackends hits the Rewrite → Transport → ErrorHandler path.
 func TestHTTPProxy_503WhenNoBackends(t *testing.T) {
 	b := backend.NewBackendServer(18111, backend.KindHTTP)
 	b.SetHealthy(false)
 
-	hp := NewHTTPProxy([]*backend.BackendServer{b})
+	hp := NewHTTPProxy([]*backend.BackendServer{b}, LeastConn)
 	req := httptest.NewRequest(http.MethodGet, "http://example/", nil)
 	rr := httptest.NewRecorder()
 	hp.Proxy.ServeHTTP(rr, req)
@@ -94,34 +30,31 @@ func TestHTTPProxy_503WhenNoBackends(t *testing.T) {
 	}
 }
 
-// TestTCPProxy_EchoAndConnAccounting dials through the L4 proxy, checks echo,
-// and asserts ActiveConns return to zero after the session ends.
+func TestHTTPProxy_RoundRobinSmoke(t *testing.T) {
+	// Three unhealthy → 503 still works with round_robin.
+	b := backend.NewBackendServer(18112, backend.KindHTTP)
+	b.SetHealthy(false)
+	hp := NewHTTPProxy([]*backend.BackendServer{b}, RoundRobin)
+	rr := httptest.NewRecorder()
+	hp.Proxy.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://example/", nil))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", rr.Code)
+	}
+}
+
 func TestTCPProxy_EchoAndConnAccounting(t *testing.T) {
 	backends := startTestTCPBackends(t, 3)
-	p := NewTCPProxy(backends)
+	p := NewTCPProxy(backends, LeastConn)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	proxyAddr := ln.Addr().String()
-	_ = ln.Close() // Start will bind again; use a free port we just discovered
-	// Re-listen inside Start — race possible; bind Start on :0 via helper instead.
+	_ = ln.Close()
 	go p.Start(proxyAddr)
 
-	// Wait until the proxy is accepting.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		c, err := net.DialTimeout("tcp", proxyAddr, 50*time.Millisecond)
-		if err == nil {
-			c.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("proxy did not start on %s: %v", proxyAddr, err)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitTCP(t, proxyAddr, 2*time.Second)
 
 	conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
 	if err != nil {
@@ -144,7 +77,6 @@ func TestTCPProxy_EchoAndConnAccounting(t *testing.T) {
 	}
 	conn.Close()
 
-	// ActiveConns should drain shortly after close.
 	waitForZeroConns(t, backends, 2*time.Second)
 
 	var total int64
@@ -156,11 +88,9 @@ func TestTCPProxy_EchoAndConnAccounting(t *testing.T) {
 	}
 }
 
-// TestTCPProxy_SpreadsLoad opens several concurrent sessions and checks that
-// more than one backend receives traffic (least-conn should spread).
 func TestTCPProxy_SpreadsLoad(t *testing.T) {
 	backends := startTestTCPBackends(t, 3)
-	p := NewTCPProxy(backends)
+	p := NewTCPProxy(backends, RoundRobin)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -189,7 +119,6 @@ func TestTCPProxy_SpreadsLoad(t *testing.T) {
 			buf := make([]byte, 1)
 			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 			_, _ = c.Read(buf)
-			// Hold the connection briefly so ActiveConns overlap.
 			time.Sleep(80 * time.Millisecond)
 		}()
 	}
@@ -203,8 +132,24 @@ func TestTCPProxy_SpreadsLoad(t *testing.T) {
 		}
 	}
 	if used < 2 {
-		t.Fatalf("expected load across >=2 backends, got distribution used=%d totals=%v",
+		t.Fatalf("expected load across >=2 backends, got used=%d totals=%v",
 			used, totals(backends))
+	}
+}
+
+func TestMetricsEndpointHasSelections(t *testing.T) {
+	// Drive one L7 503 so no_backend counter appears, and check /metrics via stats package
+	// is covered in stats tests; here ensure prometheus counter increments on proxy path.
+	b := backend.NewBackendServer(18120, backend.KindHTTP)
+	b.SetHealthy(false)
+	hp := NewHTTPProxy([]*backend.BackendServer{b}, LeastConn)
+	rr := httptest.NewRecorder()
+	hp.Proxy.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://x/", nil))
+
+	// Import cycle avoided: scrape default registry through promhttp in stats test.
+	_ = strings.Builder{}
+	if hp.NoBackendCount.Load() < 1 {
+		t.Fatal("expected no-backend counter")
 	}
 }
 

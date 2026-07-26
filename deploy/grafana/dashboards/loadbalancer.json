@@ -1,0 +1,123 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "title": "Selections rate by backend (L7)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (backend) (rate(lb_selections_total{layer=\"l7\"}[1m]))",
+          "legendFormat": ":{{backend}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "Selections rate by backend (L4)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (backend) (rate(lb_selections_total{layer=\"l4\"}[1m]))",
+          "legendFormat": ":{{backend}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "Active connections",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "lb_active_connections",
+          "legendFormat": "{{layer}} :{{backend}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "title": "Backend up (1=healthy)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "lb_backend_up",
+          "legendFormat": "{{layer}} :{{backend}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 1
+        }
+      }
+    },
+    {
+      "title": "No-backend / dial failures / errors (rate)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (layer) (rate(lb_no_backend_total[1m]))",
+          "legendFormat": "no_backend {{layer}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (layer) (rate(lb_dial_failures_total[1m]))",
+          "legendFormat": "dial_fail {{layer}}",
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (layer) (rate(lb_errors_total[1m]))",
+          "legendFormat": "errors {{layer}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "title": "Selections by algorithm (total)",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 24, "x": 0, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (algorithm) (lb_selections_total)",
+          "legendFormat": "{{algorithm}}",
+          "refId": "A"
+        }
+      ]
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": ["loadbalancer", "learning"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Load Balancer",
+  "uid": "lb-learning",
+  "version": 1
+}

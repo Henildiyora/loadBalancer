@@ -1,35 +1,29 @@
 // Package proxy implements L4 (TCP) and L7 (HTTP) load-balancing proxies.
 //
 // This file is the L4 path: it accepts raw TCP connections and tunnels bytes
-// to the least-loaded healthy backend. Unlike HTTP (L7), we never inspect
-// application data — we only forward the byte stream both ways.
+// to a backend chosen by the shared Selector. Unlike HTTP (L7), we never
+// inspect application data — we only forward the byte stream both ways.
 package proxy
 
 import (
 	"io"
 	"log"
-	"math"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Henildiyora/loadBalancer/internal/backend"
+	"github.com/Henildiyora/loadBalancer/internal/metrics"
 )
 
-// TCPProxy is a Layer-4 least-connections load balancer.
+// TCPProxy is a Layer-4 load balancer using the shared Selector.
 //
 // Learning note: we reuse BackendServer.ActiveConns / IncrementConns so L4 and
 // L7 share one counter model. That makes the /stats dashboard easy to read.
 type TCPProxy struct {
-	targets []*backend.BackendServer
-
-	// Optional cache: reuse lastSelected while its load is still close to the
-	// last observed global minimum (within cacheThreshold). Same idea as L7.
-	mu             sync.Mutex
-	lastSelected   *backend.BackendServer
-	globalMinConns int64
-	cacheThreshold int64
+	selector *Selector
 
 	// Proxy-level metrics for the stats dashboard (not per-backend).
 	TotalSelections atomic.Int64 // times we successfully picked a backend
@@ -38,17 +32,20 @@ type TCPProxy struct {
 }
 
 // NewTCPProxy builds an L4 proxy over the given backend pool.
-func NewTCPProxy(targets []*backend.BackendServer) *TCPProxy {
+func NewTCPProxy(targets []*backend.BackendServer, algo Algorithm) *TCPProxy {
 	return &TCPProxy{
-		targets:        targets,
-		globalMinConns: math.MaxInt64,
-		cacheThreshold: 2, // reuse cached backend if conns <= min + 2
+		selector: NewSelector(targets, algo),
 	}
+}
+
+// Algorithm returns the configured selection policy.
+func (p *TCPProxy) Algorithm() Algorithm {
+	return p.selector.Algorithm()
 }
 
 // Targets returns the backend pool (used by the stats server).
 func (p *TCPProxy) Targets() []*backend.BackendServer {
-	return p.targets
+	return p.selector.Targets()
 }
 
 // Start listens on listenAddr and proxies each accepted connection.
@@ -65,7 +62,8 @@ func (p *TCPProxy) Start(listenAddr string) {
 	}
 	defer listener.Close()
 
-	log.Printf("[L4] TCP proxy running on %s", listenAddr)
+	algoLabel := string(p.selector.Algorithm())
+	log.Printf("[L4] TCP proxy (%s) running on %s", algoLabel, listenAddr)
 
 	for {
 		// 1. Accept a new client connection (blocks until someone connects).
@@ -75,100 +73,46 @@ func (p *TCPProxy) Start(listenAddr string) {
 			continue
 		}
 
-		// 2. Pick the least-loaded healthy backend.
-		chosen := p.selectBackend()
+		// 2. Pick a backend (algorithm from Selector; ip_hash uses client IP).
+		clientHost := ClientHostFromAddr(clientConn.RemoteAddr().String())
+		chosen := p.selector.Pick(clientHost)
 		if chosen == nil {
-			// Example: all backends unhealthy or at MaxConns → close client.
 			p.NoBackendCount.Add(1)
+			metrics.NoBackendTotal.WithLabelValues("l4", algoLabel).Inc()
 			log.Printf("[L4] No healthy backends available; closing client")
 			clientConn.Close()
 			continue
 		}
 
 		// 3. Dial the backend BEFORE counting the connection.
-		//    If dial fails we must NOT leave ActiveConns inflated.
 		backendConn, err := net.DialTimeout("tcp", chosen.Addr, 3*time.Second)
 		if err != nil {
 			p.DialFailures.Add(1)
+			metrics.DialFailuresTotal.WithLabelValues("l4").Inc()
 			log.Printf("[L4] Failed to dial backend %s: %v", chosen.Addr, err)
-			// Mark unhealthy immediately so the next accept skips it until
-			// the health checker confirms it is back.
 			chosen.SetHealthy(false)
 			clientConn.Close()
 			continue
 		}
 
 		// 4. Only now register this session on the backend.
-		//    IncrementConns also bumps TotalReqs (useful in /stats).
 		chosen.IncrementConns()
 		p.TotalSelections.Add(1)
-		log.Printf("[L4] Route selected -> Port %d (Active Conns: %d)",
-			chosen.Port, chosen.GetConns())
+		metrics.SelectionsTotal.WithLabelValues("l4", algoLabel, strconv.Itoa(chosen.Port)).Inc()
+		log.Printf("[L4] Route selected (%s) -> Port %d (Active Conns: %d)",
+			algoLabel, chosen.Port, chosen.GetConns())
 
 		// 5. Bridge client <-> backend on a goroutine so Accept can continue.
 		go p.forwardTraffic(clientConn, backendConn, chosen)
 	}
 }
 
-// selectBackend picks the least-loaded backend that can accept a connection.
-//
-// Algorithm (least-connections with a small cache):
-//  1. If lastSelected is still healthy and its conns <= globalMinConns+threshold,
-//     reuse it (avoids scanning every accept under steady load).
-//  2. Otherwise full-scan the pool for the true minimum.
-//
-// Example: backends have ActiveConns [5, 2, 8] → pick the one with 2.
-func (p *TCPProxy) selectBackend() *backend.BackendServer {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	// --- Fast path: reuse cache when still "close enough" to the minimum ---
-	if p.lastSelected != nil && p.lastSelected.CanAcceptConnection() {
-		current := p.lastSelected.GetConns()
-		if current <= p.globalMinConns+p.cacheThreshold {
-			return p.lastSelected
-		}
-	}
-
-	// --- Slow path: full least-connections scan ---
-	var chosen *backend.BackendServer
-	var minConns int64 = math.MaxInt64
-
-	for _, b := range p.targets {
-		// Skip unhealthy or saturated backends.
-		if !b.CanAcceptConnection() {
-			continue
-		}
-		current := b.GetConns()
-		if current < minConns {
-			minConns = current
-			chosen = b
-		}
-	}
-
-	if chosen == nil {
-		return nil
-	}
-
-	// Refresh cache so the next few accepts can take the fast path.
-	p.lastSelected = chosen
-	p.globalMinConns = minConns
-	return chosen
-}
-
 // forwardTraffic copies bytes in BOTH directions until either side closes.
 //
 // Why WaitGroup?
 //   TCP is full-duplex: client→backend and backend→client run at the same time.
-//   We must wait for BOTH copies to finish before DecrementConns — otherwise
-//   least-connections would think the session ended early.
-//
-// Why close both conns when either direction ends?
-//   Closing unblocks the other io.Copy (it returns on EOF / error). That is a
-//   simple learning pattern; production proxies often use CloseWrite for
-//   cleaner half-close semantics.
+//   We must wait for BOTH copies to finish before DecrementConns.
 func (p *TCPProxy) forwardTraffic(clientConn, backendConn net.Conn, b *backend.BackendServer) {
-	// Always release the least-conn slot when the session is fully done.
 	defer b.DecrementConns()
 	defer clientConn.Close()
 	defer backendConn.Close()
@@ -176,17 +120,14 @@ func (p *TCPProxy) forwardTraffic(clientConn, backendConn net.Conn, b *backend.B
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Direction A: client → backend
 	go func() {
 		defer wg.Done()
 		if _, err := io.Copy(backendConn, clientConn); err != nil {
 			log.Printf("[L4] client->backend copy ended: %v", err)
 		}
-		// Unblock the other direction if it is still waiting on Read.
 		_ = backendConn.Close()
 	}()
 
-	// Direction B: backend → client
 	go func() {
 		defer wg.Done()
 		if _, err := io.Copy(clientConn, backendConn); err != nil {

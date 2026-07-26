@@ -1,7 +1,8 @@
 // Package stats serves a tiny admin HTTP server for demos and the GitHub README.
 //
-//   GET /stats     → JSON snapshot of L4 + L7 backends and proxy counters
-//   GET /          → simple HTML dashboard that polls /stats every second
+//	GET /stats     → JSON snapshot of L4 + L7 backends and proxy counters
+//	GET /metrics   → Prometheus scrape endpoint
+//	GET /          → simple HTML dashboard that polls /stats every second
 //
 // Listening on a separate port (:9090) keeps admin traffic off the data path.
 package stats
@@ -14,14 +15,15 @@ import (
 
 	"github.com/Henildiyora/loadBalancer/internal/backend"
 	"github.com/Henildiyora/loadBalancer/internal/proxy"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // Snapshot is the JSON shape returned by GET /stats.
-// Field names are stable so the dashboard (and README curl examples) stay simple.
 type Snapshot struct {
-	GeneratedAt string         `json:"generatedAt"`
-	L7          LayerSnapshot  `json:"l7"`
-	L4          LayerSnapshot  `json:"l4"`
+	GeneratedAt string        `json:"generatedAt"`
+	Algorithm   string        `json:"algorithm"` // shared LB_ALGORITHM for L4+L7
+	L7          LayerSnapshot `json:"l7"`
+	L4          LayerSnapshot `json:"l4"`
 }
 
 // LayerSnapshot groups one proxy layer (HTTP or TCP).
@@ -32,20 +34,20 @@ type LayerSnapshot struct {
 
 // ProxyMetrics are load-balancer-level counters (not per-backend).
 type ProxyMetrics struct {
-	TotalSelections int64 `json:"totalSelections"` // successful picks
-	DialFailures    int64 `json:"dialFailures"`    // L4 dial errors (0 on L7)
-	NoBackendCount  int64 `json:"noBackendCount"`  // 503 / closed accepts
-	ErrorCount      int64 `json:"errorCount"`      // L7 upstream 502s (0 on L4)
+	TotalSelections int64 `json:"totalSelections"`
+	DialFailures    int64 `json:"dialFailures"`
+	NoBackendCount  int64 `json:"noBackendCount"`
+	ErrorCount      int64 `json:"errorCount"`
 }
 
 // BackendMetrics is one upstream row in the dashboard.
 type BackendMetrics struct {
 	Port        int    `json:"port"`
 	Addr        string `json:"addr"`
-	Kind        string `json:"kind"` // "http" or "tcp"
+	Kind        string `json:"kind"`
 	Healthy     bool   `json:"healthy"`
-	ActiveConns int64  `json:"activeConns"` // in-flight — drives least-connections
-	TotalReqs   int64  `json:"totalReqs"`   // lifetime count
+	ActiveConns int64  `json:"activeConns"`
+	TotalReqs   int64  `json:"totalReqs"`
 	MaxConns    int64  `json:"maxConns"`
 }
 
@@ -65,8 +67,10 @@ func (s *Server) Start(addr string) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/stats", s.handleStats)
 	mux.HandleFunc("/", s.handleDashboard)
+	// Prometheus text exposition — scraped by Prometheus, not by browsers usually.
+	mux.Handle("/metrics", promhttp.Handler())
 
-	log.Printf("[Stats] Dashboard on http://localhost%s  (JSON at /stats)", addr)
+	log.Printf("[Stats] Dashboard http://localhost%s  |  /stats  |  /metrics", addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatalf("[Stats] Server error: %v", err)
 	}
@@ -86,6 +90,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 func (s *Server) buildSnapshot() Snapshot {
 	return Snapshot{
 		GeneratedAt: time.Now().Format(time.RFC3339),
+		Algorithm:   string(s.HTTP.Algorithm()),
 		L7: LayerSnapshot{
 			Proxy: ProxyMetrics{
 				TotalSelections: s.HTTP.TotalSelections.Load(),
@@ -130,8 +135,6 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(dashboardHTML))
 }
 
-// Minimal dashboard: vanilla JS polls /stats every 1s and draws bars.
-// No frameworks — easy to read and good for README screenshots.
 const dashboardHTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -159,7 +162,16 @@ const dashboardHTML = `<!DOCTYPE html>
       line-height: 1.45;
     }
     h1 { font-size: 1.25rem; font-weight: 600; margin: 0 0 0.25rem; }
-    .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 1.5rem; }
+    .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 0.75rem; }
+    .algo {
+      display: inline-block;
+      margin-bottom: 1.25rem;
+      padding: 0.2rem 0.55rem;
+      border: 1px solid #2a3548;
+      border-radius: 4px;
+      color: var(--accent);
+      font-size: 0.85rem;
+    }
     .grid { display: grid; gap: 1.25rem; grid-template-columns: 1fr 1fr; }
     @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
     section {
@@ -182,11 +194,13 @@ const dashboardHTML = `<!DOCTYPE html>
     }
     .pill.ok { background: rgba(62,207,142,0.15); color: var(--ok); }
     .pill.bad { background: rgba(240,113,120,0.15); color: var(--bad); }
+    a { color: var(--bar); }
   </style>
 </head>
 <body>
   <h1>Load Balancer — Live Stats</h1>
-  <p class="sub">Polling <code>/stats</code> every 1s · least-connections demo</p>
+  <p class="sub">Polling <code>/stats</code> every 1s · also <a href="/metrics">/metrics</a> for Prometheus</p>
+  <div class="algo" id="algo">algorithm: —</div>
   <p class="sub" id="ts">—</p>
   <div class="grid">
     <section>
@@ -227,6 +241,7 @@ const dashboardHTML = `<!DOCTYPE html>
       try {
         const res = await fetch("/stats");
         const data = await res.json();
+        document.getElementById("algo").textContent = "algorithm: " + (data.algorithm || "—");
         document.getElementById("ts").textContent = "Updated " + data.generatedAt;
         renderLayer(
           document.getElementById("l7-proxy"),
